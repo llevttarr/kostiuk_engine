@@ -70,7 +70,7 @@ def build_init(name, scene, train_ids, split_stem, seed, cache, overwrite=False)
                 stats["sfm_settings"] = sfm_settings(scene.dataset)
             t0 = time.time()
             try:
-                xyz, rgb = compute_init(name, scene, train_ids, seed)
+                xyz, rgb = compute_init(name, scene, train_ids, seed, cache, split_stem)
                 write_ply(ply, xyz, rgb)
                 stats.update(status="ok", **init_quality(scene, train_ids, xyz))
             except NotImplementedError as e:
@@ -95,7 +95,7 @@ def get_init(name, scene, train_ids, split_stem, seed, cache):
     return read_ply(init_path(cache, scene.dataset, scene.name, split_stem, name, seed))
 
 
-def compute_init(name, scene, train_ids, seed):
+def compute_init(name, scene, train_ids, seed, cache=None, split_stem=None):
     """(xyz (N, 3), rgb (N, 3) in [0, 1]) float32, from the train views only."""
     if name == "random":
         return random_init(scene, train_ids, 0 if seed is None else seed)
@@ -106,7 +106,7 @@ def compute_init(name, scene, train_ids, seed):
     if name == "foundation":
         return foundation_init(scene, train_ids)
     if name == "cross_view":
-        return cross_view_init(scene, train_ids)
+        return cross_view_init(scene, train_ids, cache=cache, split_stem=split_stem)
     raise ValueError(f"unknown init {name}")
 
 
@@ -353,13 +353,44 @@ def rank01(x):
     return out
 
 
+def view_orders(n, k=6, seed=0):
+    """Up to k distinct view orders: all of them when there are few views, random ones otherwise."""
+    import itertools
+    import math
+
+    if math.factorial(n) <= k:
+        return [tuple(o) for o in itertools.permutations(range(n))]
+    rng = np.random.default_rng(seed)
+    orders = [tuple(range(n))]
+    while len(orders) < k:
+        o = tuple(int(i) for i in rng.permutation(n))
+        if o not in orders:
+            orders.append(o)
+    return orders
+
+
+def sfm_points(scene, train_ids, cache=None, split_stem=None):
+    """Colmap points for these views, read from the init cache when it already holds them."""
+    if cache and split_stem:
+        ply = init_path(cache, scene.dataset, scene.name, split_stem, "sparse_sfm", None)
+        if ply.exists():
+            return read_ply(ply)
+    return sparse_sfm_init(scene, train_ids)
+
+
 def cross_view_init(
-    scene, train_ids, max_points=100_000, keep=0.5, weights=(1.0, 1.0, 1.0), include_sfm=True
+    scene,
+    train_ids,
+    max_points=100_000,
+    keep=0.5,
+    weights=(1.0, 1.0, 1.0),
+    include_sfm=True,
+    passes=6,
+    cache=None,
+    split_stem=None,
 ):
     """Vggt points kept by confidence, stability across view orders and agreement with colmap."""
-    import itertools
-
-    orders = list(itertools.permutations(range(len(train_ids))))[:6]
+    orders = view_orders(len(train_ids), passes)
     runs = [vggt_pointmap(scene, train_ids, o) for o in orders]
     xyz = np.median(np.stack([r[0] for r in runs]), axis=0)
     conf = np.mean(np.stack([r[1] for r in runs]), axis=0)
@@ -371,7 +402,7 @@ def cross_view_init(
     sfm_xyz = np.zeros((0, 3), dtype=np.float32)
     if include_sfm:
         try:
-            sfm_xyz, sfm_rgb = sparse_sfm_init(scene, train_ids)
+            sfm_xyz, sfm_rgb = sfm_points(scene, train_ids, cache, split_stem)
         except Exception:
             sfm_rgb = np.zeros((0, 3), dtype=np.float32)
     agree = sfm_agreement(scene, train_ids, xyz, sfm_xyz, scale)

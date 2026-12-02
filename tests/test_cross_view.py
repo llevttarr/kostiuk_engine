@@ -139,3 +139,22 @@ def test_cross_view_is_registered():
     assert "cross_view" in I.INITS
     with pytest.raises(ValueError):
         I.compute_init("cross_views", None, [0], None)
+
+
+def test_view_orders_enumerates_all_three_view_permutations():
+    o = I.view_orders(3)
+    assert len(o) == 6 and len(set(o)) == 6
+    assert all(sorted(x) == [0, 1, 2] for x in o)
+
+
+def test_view_orders_samples_when_there_are_many_views():
+    o = I.view_orders(12, k=6)
+    assert len(o) == 6 and len(set(o)) == 6
+    assert all(sorted(x) == list(range(12)) for x in o)
+    # the point is a real change of context, not a swap of the last two frames
+    assert any(x[:6] != tuple(range(6)) for x in o)
+
+
+def test_view_orders_is_seeded():
+    assert I.view_orders(12, seed=3) == I.view_orders(12, seed=3)
+    assert I.view_orders(12, seed=3) != I.view_orders(12, seed=4)
