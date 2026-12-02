@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-INITS = ("random", "sparse_sfm", "dense_mvs", "foundation")
+INITS = ("random", "sparse_sfm", "dense_mvs", "foundation", "cross_view")
 SEEDED_INITS = {"random"}
 VGGT_MODEL = "facebook/VGGT-1B"
 
@@ -105,6 +105,8 @@ def compute_init(name, scene, train_ids, seed):
         return dense_mvs_init(scene, train_ids)
     if name == "foundation":
         return foundation_init(scene, train_ids)
+    if name == "cross_view":
+        return cross_view_init(scene, train_ids)
     raise ValueError(f"unknown init {name}")
 
 
@@ -187,29 +189,13 @@ def foundation_init(scene, train_ids, max_points=100_000, conf_quantile=0.5):
     """Vggt pointmaps on the train views, moved into the dataset frame by a sim(3) on the cameras."""
     import torch
 
-    try:
-        from vggt.models.vggt import VGGT
-        from vggt.utils.load_fn import load_and_preprocess_images
-        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
-    except ImportError:
-        raise NotImplementedError(
-            "foundation init needs vggt: pip install git+https://github.com/facebookresearch/vggt"
-        ) from None
+    load_and_preprocess_images, pose_encoding_to_extri_intri = vggt_utils()
 
     cams = [scene.get_camera(i) for i in train_ids]
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         torch.cuda.empty_cache()
-    if device not in _VGGT_CACHE:
-        m = VGGT.from_pretrained(VGGT_MODEL).to(device).eval()
-        m.depth_head = None
-        m.track_head = None
-        if getattr(m, "point_head", None) is not None and hasattr(
-            m.point_head, "frames_chunk_size"
-        ):
-            m.point_head.frames_chunk_size = 2
-        _VGGT_CACHE[device] = m
-    model = _VGGT_CACHE[device]
+    model = vggt_model(device)
     images = load_and_preprocess_images([str(c.image_path) for c in cams]).to(device)
     use_bf16 = device == "cuda" and torch.cuda.get_device_capability()[0] >= 8
     half = torch.bfloat16 if use_bf16 else torch.float16
@@ -220,12 +206,9 @@ def foundation_init(scene, train_ids, max_points=100_000, conf_quantile=0.5):
         _VGGT_CACHE.clear()
         torch.cuda.empty_cache()
         device = "cpu"
-        m = VGGT.from_pretrained(VGGT_MODEL).to(device).eval()
-        m.depth_head = None
-        m.track_head = None
         images = images.cpu()
         with torch.no_grad():
-            pred = m(images)
+            pred = vggt_model(device)(images)
 
     extr, _ = pose_encoding_to_extri_intri(pred["pose_enc"].float(), images.shape[-2:])
     extr = extr[0].cpu().numpy()
@@ -246,6 +229,171 @@ def foundation_init(scene, train_ids, max_points=100_000, conf_quantile=0.5):
         idx = np.random.default_rng(0).choice(len(xyz), max_points, replace=False)
         xyz, rgb = xyz[idx], rgb[idx]
     return xyz.astype(np.float32), rgb.clip(0, 1).astype(np.float32)
+
+
+def vggt_utils():
+    """(load_and_preprocess_images, pose_encoding_to_extri_intri), raising if vggt is absent."""
+    try:
+        from vggt.utils.load_fn import load_and_preprocess_images
+        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+    except ImportError:
+        raise NotImplementedError(
+            "vggt inits need vggt: pip install git+https://github.com/facebookresearch/vggt"
+        ) from None
+    return load_and_preprocess_images, pose_encoding_to_extri_intri
+
+
+def vggt_model(device):
+    """Vggt-1b with the heads we never read dropped, cached per device."""
+    try:
+        from vggt.models.vggt import VGGT
+    except ImportError:
+        raise NotImplementedError(
+            "vggt inits need vggt: pip install git+https://github.com/facebookresearch/vggt"
+        ) from None
+
+    if device not in _VGGT_CACHE:
+        m = VGGT.from_pretrained(VGGT_MODEL).to(device).eval()
+        m.depth_head = None
+        m.track_head = None
+        if getattr(m, "point_head", None) is not None and hasattr(
+            m.point_head, "frames_chunk_size"
+        ):
+            m.point_head.frames_chunk_size = 2
+        _VGGT_CACHE[device] = m
+    return _VGGT_CACHE[device]
+
+
+def vggt_pointmap(scene, train_ids, order):
+    """One vggt pass with the views fed in `order`, points put in the dataset frame.
+
+    Returns xyz (S, H, W, 3), conf (S, H, W), rgb (S, H, W, 3), back in train_ids order.
+    """
+    import torch
+
+    load_and_preprocess_images, pose_encoding_to_extri_intri = vggt_utils()
+    cams = [scene.get_camera(i) for i in train_ids]
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    images = load_and_preprocess_images([str(cams[i].image_path) for i in order]).to(device)
+    half = (
+        torch.bfloat16
+        if device == "cuda" and torch.cuda.get_device_capability()[0] >= 8
+        else torch.float16
+    )
+    with torch.no_grad(), torch.autocast(device_type=device, dtype=half):
+        pred = vggt_model(device)(images)
+
+    extr, _ = pose_encoding_to_extri_intri(pred["pose_enc"].float(), images.shape[-2:])
+    extr = extr[0].cpu().numpy()
+    pts = pred["world_points"][0].float().cpu().numpy()
+    conf = pred["world_points_conf"][0].float().cpu().numpy()
+    rgb = images.permute(0, 2, 3, 1).float().cpu().numpy()
+    del pred, images
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    # this pass has its own world frame, so align it before anything is compared across passes
+    fed = [cams[i] for i in order]
+    s, R, T = align_sim3([(e[:3, :3], e[:3, 3]) for e in extr], [(c.R, c.t) for c in fed])
+    pts = s * (pts @ R.T) + T
+
+    back = np.argsort(order)
+    return pts[back], conf[back], rgb[back]
+
+
+def permutation_spread(runs, scale):
+    """How far each pixel's point wanders between passes, in units of the scene extent, (S, H, W)."""
+    stack = np.stack(runs)
+    mid = np.median(stack, axis=0)
+    return np.median(np.linalg.norm(stack - mid, axis=-1), axis=0) / max(scale, 1e-8)
+
+
+def sfm_agreement(scene, train_ids, xyz, sfm_xyz, scale, radius=16, tol=0.02):
+    """Per-pixel depth agreement with the colmap points, 0.5 where colmap says nothing, (S, H, W)."""
+    from scipy.spatial import cKDTree
+
+    out = np.full(xyz.shape[:3], 0.5, dtype=np.float32)
+    if not len(sfm_xyz):
+        return out
+    H, W = xyz.shape[1:3]
+    for k, iid in enumerate(train_ids):
+        cam = scene.get_camera(iid)
+        pc = sfm_xyz @ cam.R.T + cam.t
+        front = pc[:, 2] > 1e-6
+        if not front.any():
+            continue
+        pc = pc[front]
+        # vggt works on a square resize of the image, so put colmap's pixels on the same grid
+        u = (cam.fx * pc[:, 0] / pc[:, 2] + cam.cx) * W / cam.width
+        v = (cam.fy * pc[:, 1] / pc[:, 2] + cam.cy) * H / cam.height
+        inside = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        if not inside.any():
+            continue
+        tree = cKDTree(np.stack([v[inside], u[inside]], axis=1))
+        gv, gu = np.mgrid[0:H, 0:W]
+        dist, idx = tree.query(np.stack([gv.ravel(), gu.ravel()], axis=1), k=1)
+        near = dist <= radius
+
+        cam_z = (xyz[k].reshape(-1, 3) @ cam.R.T + cam.t)[:, 2]
+        delta = np.abs(cam_z - pc[inside][:, 2][idx])
+        agree = np.exp(-delta / max(tol * scale, 1e-8))
+        flat = out[k].reshape(-1)
+        flat[near] = agree[near]
+        out[k] = flat.reshape(H, W)
+    return out
+
+
+def rank01(x):
+    """Values replaced by their rank, scaled to [0, 1]."""
+    order = np.argsort(x, kind="stable")
+    out = np.empty(len(x), dtype=np.float64)
+    out[order] = np.linspace(0, 1, len(x))
+    return out
+
+
+def cross_view_init(
+    scene, train_ids, max_points=100_000, keep=0.5, weights=(1.0, 1.0, 1.0), include_sfm=True
+):
+    """Vggt points kept by confidence, stability across view orders and agreement with colmap."""
+    import itertools
+
+    orders = list(itertools.permutations(range(len(train_ids))))[:6]
+    runs = [vggt_pointmap(scene, train_ids, o) for o in orders]
+    xyz = np.median(np.stack([r[0] for r in runs]), axis=0)
+    conf = np.mean(np.stack([r[1] for r in runs]), axis=0)
+    rgb = runs[0][2]
+
+    scale = scene.camera_extent(train_ids)
+    spread = permutation_spread([r[0] for r in runs], scale)
+
+    sfm_xyz = np.zeros((0, 3), dtype=np.float32)
+    if include_sfm:
+        try:
+            sfm_xyz, sfm_rgb = sparse_sfm_init(scene, train_ids)
+        except Exception:
+            sfm_rgb = np.zeros((0, 3), dtype=np.float32)
+    agree = sfm_agreement(scene, train_ids, xyz, sfm_xyz, scale)
+
+    wc, ws, wa = weights
+    score = (
+        wc * rank01(conf.reshape(-1))
+        - ws * rank01(spread.reshape(-1))
+        + wa * rank01(agree.reshape(-1))
+    )
+    pts, cols = xyz.reshape(-1, 3), rgb.reshape(-1, 3)
+    take = score >= np.quantile(score, keep)
+    pts, cols = pts[take], cols[take]
+    assert len(pts), "every vggt point was scored out"
+    if len(pts) > max_points:
+        idx = np.random.default_rng(0).choice(len(pts), max_points, replace=False)
+        pts, cols = pts[idx], cols[idx]
+
+    if include_sfm and len(sfm_xyz):
+        pts = np.concatenate([pts, sfm_xyz])
+        cols = np.concatenate([cols, sfm_rgb])
+    return pts.astype(np.float32), cols.clip(0, 1).astype(np.float32)
 
 
 def align_sim3(src, dst):

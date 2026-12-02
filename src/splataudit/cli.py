@@ -4,7 +4,7 @@ import numpy as np
 
 from splataudit.data import DATASETS
 
-INITS = ["random", "sparse_sfm", "dense_mvs", "foundation"]
+INITS = ["random", "sparse_sfm", "dense_mvs", "foundation", "cross_view"]
 METHODS = ["vanilla", "fsgs", "dngaussian", "dropgaussian", "cross_view_gating"]
 
 
